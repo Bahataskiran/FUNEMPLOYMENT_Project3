@@ -378,14 +378,14 @@ class SupplementService:
             limit_amount, limit_unit = limit_entry
             if ing.unit.casefold() != limit_unit.casefold():
                 continue
-            total_today = daily_totals.get((ing_key, ing.unit), 0.0)
+            total_today = daily_totals.get((ing_key, ing.unit.casefold()), 0.0)
             if total_today > limit_amount:
                 alerts.append(
                     Alert(
                         kind="UPPER_LIMIT",
                         message=(
                             f"{target_date} tarihinde toplam {ing.ingredient_name} alımı "
-                            f"{total_today:g} {ing.unit} oldu (günlük üst limit: {limit_amount:g} {limit_unit})."
+                            f"{total_today:g} {limit_unit} oldu (günlük üst limit: {limit_amount:g} {limit_unit})."
                         ),
                         next_step=(
                             f"Bugün {ing.ingredient_name} içeren ek takviye almayın ve dozajınızı gözden geçirin."
@@ -755,7 +755,7 @@ class SupplementService:
 
         supplements = self._repo.list_supplements()
         daily_doses = self._repo.get_daily_dose_totals(ref_date_str)
-        last_timestamps = self._repo.get_last_intake_timestamps()
+        last_timestamps = self._repo.get_last_intake_timestamps(up_to=ref_ts)
 
         results: list[SupplementDailyStatus] = []
         for supp in supplements:
@@ -965,14 +965,16 @@ class SupplementService:
         totals = self._repo.get_daily_ingredient_totals(valid_date)
         summary: list[dict[str, object]] = []
 
-        for (ing_lower, unit), total_amount in sorted(totals.items()):
+        for (ing_lower, unit_lower), total_amount in sorted(totals.items()):
             limit_entry = self._upper_limits.get(ing_lower)
             upper_limit: float | None = None
             percent_of_limit: float | None = None
+            display_unit = unit_lower
             status = "NO_LIMIT"
 
-            if limit_entry is not None and limit_entry[1].casefold() == unit.casefold():
+            if limit_entry is not None and limit_entry[1].casefold() == unit_lower.casefold():
                 upper_limit = limit_entry[0]
+                display_unit = limit_entry[1]
                 percent_of_limit = round((total_amount / upper_limit) * 100.0, 1)
                 status = "EXCEEDED" if total_amount > upper_limit else "OK"
 
@@ -980,7 +982,7 @@ class SupplementService:
                 {
                     "date": valid_date,
                     "ingredient_name": ing_lower.title(),
-                    "unit": unit,
+                    "unit": display_unit,
                     "total_amount": round(total_amount, 2),
                     "upper_limit": upper_limit,
                     "percent_of_limit": percent_of_limit,

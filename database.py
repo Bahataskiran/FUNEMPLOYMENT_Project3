@@ -161,9 +161,22 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
             conn.execute("COMMIT")
 
 
+def _get_main_db_file(conn: sqlite3.Connection) -> Path | None:
+    """Return resolved Path of the active main SQLite file, or None for :memory:."""
+    for row in conn.execute("PRAGMA database_list").fetchall():
+        if row[1] == "main" and row[2]:
+            return Path(row[2]).resolve()
+    return None
+
+
 def backup_database(conn: sqlite3.Connection, destination_path: str | Path) -> Path:
     """Create a consistent online backup using SQLite's source.backup(destination)."""
     dest_path = _ensure_parent_dir_exists(destination_path)
+    main_file = _get_main_db_file(conn)
+    if main_file is not None and main_file == dest_path.resolve():
+        raise ValueError(
+            "Yedek hedefi aktif veritabanı dosyasıyla aynı olamaz; farklı bir dosya yolu belirtin."
+        )
     dest_conn = connect(dest_path)
     try:
         conn.backup(dest_conn)
@@ -175,6 +188,11 @@ def backup_database(conn: sqlite3.Connection, destination_path: str | Path) -> P
 def dump_database_sql(conn: sqlite3.Connection, output_path: str | Path) -> Path:
     """Serialize schema and committed records into a readable SQL reconstruction script."""
     out_path = _ensure_parent_dir_exists(output_path)
+    main_file = _get_main_db_file(conn)
+    if main_file is not None and main_file == out_path.resolve():
+        raise ValueError(
+            "SQL döküm hedefi aktif veritabanı dosyasıyla aynı olamaz; farklı bir dosya yolu belirtin."
+        )
     with out_path.open("w", encoding="utf-8") as handle:
         handle.write("PRAGMA foreign_keys=OFF;\n")
         for statement in conn.iterdump():

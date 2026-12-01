@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from flask import Flask, g, jsonify, render_template_string, request
+from flask import Flask, g, jsonify, render_template_string, request, url_for
 
 from database import connect, init_schema
 from models import (
@@ -148,7 +148,7 @@ DASHBOARD_TEMPLATE = """<!doctype html>
       {% set s = st.supplement %}
       <tr>
         <td>
-          <strong><a href="/supplements/{{ s.name }}">{{ s.name }}</a></strong><br>
+          <strong><a href="{{ url_for('supplement_detail', name=s.name) }}">{{ s.name }}</a></strong><br>
           <span class="muted">Günlük: {{ s.daily_dose }} {{ s.unit }}{% if s.schedule_time %} · Saat: {{ s.schedule_time }}{% endif %}</span>
         </td>
         <td>
@@ -385,7 +385,15 @@ def create_app(db_path: str | Path | None = None) -> Flask:
         service = get_service()
         return render_dashboard(service)
 
-    @app.get("/supplements/<name>")
+    def _extract_payload():
+        if request.is_json:
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                return True, None
+            return True, data
+        return False, request.form
+
+    @app.get("/supplements/<path:name>")
     def supplement_detail(name: str):
         """Return supplement details as JSON (200 if found, 404 if missing)."""
         service = get_service()
@@ -398,8 +406,9 @@ def create_app(db_path: str | Path | None = None) -> Flask:
     def add_supplement_route():
         """Add a new supplement from the web form or JSON payload."""
         service = get_service()
-        is_json = request.is_json
-        payload = request.get_json(silent=True) if is_json else request.form
+        is_json, payload = _extract_payload()
+        if payload is None:
+            return jsonify({"outcome": Outcome.INVALID_INPUT.value, "message": "Geçersiz JSON gövdesi."}), 400
 
         name = (payload.get("name") or "").strip()
         unit = (payload.get("unit") or "tablet").strip()
@@ -462,8 +471,9 @@ def create_app(db_path: str | Path | None = None) -> Flask:
     def remove_supplement_route():
         """Permanently delete a supplement and its linked records inside one transaction."""
         service = get_service()
-        is_json = request.is_json
-        payload = request.get_json(silent=True) if is_json else request.form
+        is_json, payload = _extract_payload()
+        if payload is None:
+            return jsonify({"outcome": Outcome.INVALID_INPUT.value, "message": "Geçersiz JSON gövdesi."}), 400
         name = (payload.get("name") or "").strip()
 
         outcome, message = service.remove_supplement(name)
@@ -478,7 +488,7 @@ def create_app(db_path: str | Path | None = None) -> Flask:
             status_code=status_code,
         )
 
-    @app.delete("/api/supplements/<name>")
+    @app.delete("/api/supplements/<path:name>")
     def api_delete_supplement(name: str):
         service = get_service()
         outcome, message = service.remove_supplement(name)
@@ -489,8 +499,9 @@ def create_app(db_path: str | Path | None = None) -> Flask:
     def restock_route():
         """Add stock quantity to an existing supplement."""
         service = get_service()
-        is_json = request.is_json
-        payload = request.get_json(silent=True) if is_json else request.form
+        is_json, payload = _extract_payload()
+        if payload is None:
+            return jsonify({"outcome": Outcome.INVALID_INPUT.value, "message": "Geçersiz JSON gövdesi."}), 400
         name = (payload.get("name") or "").strip()
         try:
             qty = int(payload.get("qty", -1))
@@ -522,8 +533,9 @@ def create_app(db_path: str | Path | None = None) -> Flask:
     def take_dose():
         """Log a TAKEN dose via form or JSON using the shared SupplementService."""
         service = get_service()
-        is_json = request.is_json
-        payload = request.get_json(silent=True) if is_json else request.form
+        is_json, payload = _extract_payload()
+        if payload is None:
+            return jsonify({"outcome": Outcome.INVALID_INPUT.value, "message": "Geçersiz JSON gövdesi."}), 400
 
         name = (payload.get("name") or "").strip()
         raw_qty = payload.get("qty")
@@ -629,7 +641,7 @@ def create_app(db_path: str | Path | None = None) -> Flask:
             }
         )
 
-    @app.get("/api/lookup/<term>")
+    @app.get("/api/lookup/<path:term>")
     def api_lookup(term: str):
         service = get_service()
         info = service.lookup_term(term)

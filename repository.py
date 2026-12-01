@@ -116,12 +116,12 @@ class SupplementRepository(ABC):
         """Return {supplement_id: total_TAKEN_dose_qty} logged on YYYY-MM-DD."""
 
     @abstractmethod
-    def get_last_intake_timestamps(self) -> dict[int, str]:
-        """Return {supplement_id: most_recent_TAKEN_timestamp} across all logs."""
+    def get_last_intake_timestamps(self, up_to: str | None = None) -> dict[int, str]:
+        """Return {supplement_id: most_recent_TAKEN_timestamp} up to optional timestamp."""
 
     @abstractmethod
     def get_daily_ingredient_totals(self, target_date: str) -> dict[tuple[str, str], float]:
-        """Return {(ingredient_name_lower, unit): total_TAKEN_amount} for YYYY-MM-DD."""
+        """Return {(ingredient_name_lower, unit_lower): total_TAKEN_amount} for YYYY-MM-DD."""
 
     @abstractmethod
     def find_supplements_by_ingredient(self, ingredient_name: str) -> list[tuple[str, float, str]]:
@@ -491,27 +491,38 @@ class SqliteSupplementRepository(SupplementRepository):
         ).fetchall()
         return {int(row[0]): int(row[1]) for row in rows}
 
-    def get_last_intake_timestamps(self) -> dict[int, str]:
-        rows = self._conn.execute(
-            """
-            SELECT supplement_id, MAX(taken_at)
-            FROM intake_logs
-            WHERE status = 'TAKEN'
-            GROUP BY supplement_id
-            """
-        ).fetchall()
+    def get_last_intake_timestamps(self, up_to: str | None = None) -> dict[int, str]:
+        if up_to is not None:
+            rows = self._conn.execute(
+                """
+                SELECT supplement_id, MAX(taken_at)
+                FROM intake_logs
+                WHERE status = 'TAKEN' AND taken_at <= ?
+                GROUP BY supplement_id
+                """,
+                (up_to,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT supplement_id, MAX(taken_at)
+                FROM intake_logs
+                WHERE status = 'TAKEN'
+                GROUP BY supplement_id
+                """
+            ).fetchall()
         return {int(row[0]): str(row[1]) for row in rows}
 
     def get_daily_ingredient_totals(self, target_date: str) -> dict[tuple[str, str], float]:
         """JOIN intake_logs -> supplement_ingredients to sum daily TAKEN active intake."""
         rows = self._conn.execute(
             """
-            SELECT lower(si.ingredient_name), si.unit, SUM(l.dose_qty * si.amount_per_unit)
+            SELECT lower(si.ingredient_name), lower(si.unit), SUM(l.dose_qty * si.amount_per_unit)
             FROM intake_logs AS l
             INNER JOIN supplement_ingredients AS si
                 ON si.supplement_id = l.supplement_id
             WHERE l.status = 'TAKEN' AND l.taken_at LIKE ?
-            GROUP BY lower(si.ingredient_name), si.unit
+            GROUP BY lower(si.ingredient_name), lower(si.unit)
             ORDER BY lower(si.ingredient_name) ASC
             """,
             (f"{target_date}%",),
@@ -737,10 +748,12 @@ class InMemorySupplementRepository(SupplementRepository):
                 totals[log.supplement_id] = totals.get(log.supplement_id, 0) + log.dose_qty
         return totals
 
-    def get_last_intake_timestamps(self) -> dict[int, str]:
+    def get_last_intake_timestamps(self, up_to: str | None = None) -> dict[int, str]:
         latest: dict[int, str] = {}
         for log in self._logs:
             if log.status != "TAKEN":
+                continue
+            if up_to is not None and log.taken_at > up_to:
                 continue
             prev = latest.get(log.supplement_id)
             if prev is None or log.taken_at > prev:
@@ -754,7 +767,7 @@ class InMemorySupplementRepository(SupplementRepository):
                 continue
             for ing in self._ingredients:
                 if ing.supplement_id == log.supplement_id:
-                    key = (ing.ingredient_name.casefold(), ing.unit)
+                    key = (ing.ingredient_name.casefold(), ing.unit.casefold())
                     totals[key] = totals.get(key, 0.0) + (log.dose_qty * ing.amount_per_unit)
         return totals
 

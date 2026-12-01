@@ -24,7 +24,7 @@ from urllib.error import URLError
 import cli
 from database import backup_database, connect, dump_database_sql, init_schema, transaction
 from models import Alert, Outcome
-from notifier import ConsoleNotice, Notice, TelegramNotice"
+from notifier import ConsoleNotice, Notice, TelegramNotice
 from repository import InMemorySupplementRepository, SqliteSupplementRepository
 from service import SupplementService
 from web import create_app
@@ -242,6 +242,20 @@ class SharedServiceRulesMixin:
         self.assertIn("LOW_STOCK", kinds)
         self.assertEqual(service.get_supplement("Stack B").stock_qty, 3)
 
+    def test_case_insensitive_unit_triggers_upper_limit_and_historical_last_intake(self) -> None:
+        service = self.make_service()
+        service.add_supplement("VitD Low", 10, ingredients=[("Vitamin D", 2500.0, "iu")])
+        service.add_supplement("VitD Up", 10, ingredients=[("Vitamin D", 2500.0, "IU")])
+
+        service.take_supplement("VitD Low", 1, taken_at="2026-12-01 09:00:00")
+        res = service.take_supplement("VitD Up", 1, taken_at="2026-12-01 10:00:00")
+        self.assertIn("UPPER_LIMIT", [a.kind for a in res.alerts])
+
+        # Historical status before the Dec 1 intake must not report Dec 1 as last_taken_at
+        statuses_past = service.get_inventory_status("2026-11-28 23:59:00")
+        by_name = {s.supplement.name: s for s in statuses_past}
+        self.assertIsNone(by_name["VitD Low"].last_taken_at)
+
     def test_daily_and_weekly_reports(self) -> None:
         service = self.make_service()
         service.add_supplement(
@@ -376,6 +390,19 @@ class TestSqliteConstraintsBackupsAndTransactions(unittest.TestCase):
             finally:
                 restored.close()
 
+    def test_backup_rejects_same_source_and_destination_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "live.db"
+            file_conn = connect(db_file)
+            try:
+                init_schema(file_conn)
+                with self.assertRaises(ValueError):
+                    backup_database(file_conn, db_file)
+                with self.assertRaises(ValueError):
+                    dump_database_sql(file_conn, db_file)
+            finally:
+                file_conn.close()
+
 
 class TestPolymorphicNotices(unittest.TestCase):
     def test_telegram_notice_payload_contains_aldim_button(self) -> None:
@@ -472,6 +499,8 @@ class TestCliRigorSimStepAndDemo30d(unittest.TestCase):
                 ["--db", db, "demo-30d", "--supplement", "Creatine", "--adherence", "1.5"],
                 ["--db", db, "demo-30d", "--supplement", "Creatine", "--adherence", "abc"],
                 ["--db", db, "demo-30d", "--supplement", "UnknownProduct"],
+                ["--db", db, "update", "Creatine", "--time", "09:00", "--clear-time"],
+                ["--db", db, "backup", db],
                 ["--db", str(Path(tmp) / "nonexistent_dir_xyz" / "a.db"), "init"],
                 ["--db", db, "backup", str(Path(tmp) / "no_dir_xyz" / "out.db")],
             ]
@@ -596,6 +625,16 @@ class TestFlaskWebLayer(unittest.TestCase):
         del_resp = self.client.delete("/api/supplements/Creatine")
         self.assertEqual(del_resp.status_code, 200)
         self.assertEqual(self.client.get("/supplements/Creatine").status_code, 404)
+
+    def test_web_malformed_json_returns_400_and_slash_name_works(self) -> None:
+        for ep in ("/add", "/take", "/restock", "/remove"):
+            resp = self.client.post(ep, data="{bad json", content_type="application/json")
+            self.assertEqual(resp.status_code, 400, f"Expected 400 for malformed JSON on {ep}")
+
+        add_resp = self.client.post("/add", json={"name": "A/B Complex", "stock_qty": 10})
+        self.assertEqual(add_resp.status_code, 201)
+        self.assertEqual(self.client.get("/supplements/A/B Complex").status_code, 200)
+        self.assertEqual(self.client.delete("/api/supplements/A/B Complex").status_code, 200)
 
 
 if __name__ == "__main__":

@@ -349,6 +349,8 @@ def _run_command(args: argparse.Namespace) -> int:
             return 0 if outcome == Outcome.OK else 1
 
         if args.command == "update":
+            if args.clear_time and args.schedule_time is not None:
+                raise ValueError("--time ve --clear-time parametreleri aynı anda kullanılamaz.")
             if (
                 args.daily_dose is None
                 and args.schedule_time is None
