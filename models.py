@@ -11,12 +11,37 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+import os
+from pathlib import Path
+import re
 
 
 ISO_DATETIME_FMT = "%Y-%m-%d %H:%M:%S"
 ISO_DATETIME_SHORT_FMT = "%Y-%m-%d %H:%M"
 ISO_DATE_FMT = "%Y-%m-%d"
 SCHEDULE_TIME_FMT = "%H:%M"
+USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{2,24}$")
+
+
+def validate_username(value: str) -> str:
+    """Validate single-word username matching ^[a-zA-Z0-9_-]{2,24}$."""
+    if not isinstance(value, str):
+        raise ValueError(
+            "Geçersiz kullanıcı adı. Boşluksuz, 2-24 karakter (harf, rakam, '_' veya '-') olmalıdır."
+        )
+    if value != value.strip() or not USERNAME_PATTERN.match(value):
+        raise ValueError(
+            f"Geçersiz kullanıcı adı '{value}'. Boşluksuz, 2-24 karakter (harf, rakam, '_' veya '-') olmalıdır."
+        )
+    return value
+
+
+def resolve_user_db_path(username: str, users_dir: str | Path | None = None) -> Path:
+    """Return users/<username>.db after validating username and creating users_dir."""
+    valid_user = validate_username(username)
+    base_dir = Path(users_dir if users_dir is not None else os.environ.get("TRACKER_USERS_DIR", "users"))
+    base_dir.mkdir(parents=True, exist_ok=True)
+    return base_dir / f"{valid_user}.db"
 
 
 def default_low_stock_threshold(stock_qty: int) -> int:

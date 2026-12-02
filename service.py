@@ -1064,3 +1064,45 @@ class SupplementService:
             "total_logs": len(logs),
             "supplements": items,
         }
+
+    def suggest_restock_qty(self, supplement: Supplement) -> int:
+        """Compute default restock quantity for quick-action buttons."""
+        return max(supplement.daily_dose * 10, supplement.low_stock_threshold * 2, 1)
+
+    def skip_daily_dose(
+        self,
+        name: str,
+        skipped_at: str | None = None,
+        note: str | None = None,
+    ) -> tuple[Outcome, str, IntakeLog | None]:
+        """Mark today's dose as skipped (MISSED) without modifying stock."""
+        existing = self._repo.get_supplement_by_name(name)
+        if existing is None or existing.id is None:
+            return Outcome.NOT_FOUND, f"'{name}' adlı takviye bulunamadı.", None
+
+        try:
+            ts = (
+                validate_iso_datetime(skipped_at)
+                if skipped_at is not None
+                else now_iso_datetime()
+            )
+        except ValueError as exc:
+            return Outcome.INVALID_INPUT, str(exc), None
+
+        effective_note = note or "Kullanıcı tarafından atlandı (ntfy)"
+        recorded = self._repo.record_missed_dose(existing.id, ts, note=effective_note)
+        if recorded is None:
+            return Outcome.NOT_FOUND, f"'{name}' adlı takviye bulunamadı.", None
+
+        log_entry, created_now = recorded
+        if created_now:
+            return (
+                Outcome.OK,
+                f"'{existing.name}' için günlük doz atlandı (MISSED) olarak kaydedildi.",
+                log_entry,
+            )
+        return (
+            Outcome.OK,
+            f"'{existing.name}' için bugüne ait MISSED kaydı zaten mevcut.",
+            log_entry,
+        )

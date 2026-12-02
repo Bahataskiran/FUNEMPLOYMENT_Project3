@@ -663,5 +663,238 @@ class TestFlaskWebLayer(unittest.TestCase):
         self.assertEqual(self.client.delete("/api/supplements/A/B Complex").status_code, 200)
 
 
+class TestMultiUserAndInteractiveNtfy(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.users_dir = Path(self._tmp.name) / "users"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_ntfy_action_headers_for_upcoming_and_low_stock(self) -> None:
+        upcoming = Alert(
+            kind="UPCOMING_DOSE",
+            message="Creatine dozuna 1 saat kaldı.",
+            next_step="Saat 20:00'de alın.",
+            supplement_id=1,
+            supplement_name="Creatine",
+        )
+        low_stock = Alert(
+            kind="LOW_STOCK",
+            message="Creatine stoğu kritik seviyede: 10 g kaldı.",
+            next_step="Stok ekleyin.",
+            supplement_id=1,
+            supplement_name="Creatine",
+        )
+        out_of_stock = Alert(
+            kind="OUT_OF_STOCK",
+            message="Creatine stoğu tükendi.",
+            next_step="Hemen stok ekleyin.",
+            supplement_id=1,
+            supplement_name="Creatine",
+        )
+
+        with patch.dict(
+            os.environ,
+            {"NTFY_CALLBACK_BASE_URL": "http://192.168.1.42:5000"},
+            clear=False,
+        ):
+            os.environ.pop("NTFY_TOPIC", None)
+            notice = NtfyNotice(
+                user="baha",
+                restock_qty_resolver=lambda name: 50 if name == "Creatine" else 10,
+            )
+            self.assertEqual(notice.topic, "funemployment-baha")
+            self.assertEqual(notice.callback_base_url, "http://192.168.1.42:5000")
+
+            # UPCOMING_DOSE -> 3 action buttons
+            up_headers = notice.build_headers(upcoming)
+            self.assertIn("Actions", up_headers)
+            actions_str = up_headers["Actions"]
+            self.assertIn("Aldım", actions_str)
+            self.assertIn("http://192.168.1.42:5000/api/ntfy/take", actions_str)
+            self.assertIn("Daha Sonra Haber Ver", actions_str)
+            self.assertIn("http://192.168.1.42:5000/api/ntfy/snooze", actions_str)
+            self.assertIn("Almayacağım", actions_str)
+            self.assertIn("http://192.168.1.42:5000/api/ntfy/skip", actions_str)
+            self.assertIn('"user": "baha"', actions_str)
+            self.assertIn('"supplement_name": "Creatine"', actions_str)
+
+            # LOW_STOCK & OUT_OF_STOCK -> 1 restock button
+            for alert in (low_stock, out_of_stock):
+                st_headers = notice.build_headers(alert)
+                self.assertIn("Actions", st_headers)
+                self.assertIn("Stok Ekle (+50)", st_headers["Actions"])
+                self.assertIn("http://192.168.1.42:5000/api/ntfy/restock", st_headers["Actions"])
+                self.assertIn('"qty": 50', st_headers["Actions"])
+
+        # NTFY_TOPIC env var overrides per-user topic
+        with patch.dict(os.environ, {"NTFY_TOPIC": "custom-override"}, clear=False):
+            overridden = NtfyNotice(user="baha")
+            self.assertEqual(overridden.topic, "custom-override")
+
+        # Auto-detected LAN IP fallback when NTFY_CALLBACK_BASE_URL is unset
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NTFY_CALLBACK_BASE_URL", None)
+            with patch("notifier.detect_local_lan_ip", return_value="10.0.0.15"):
+                auto_notice = NtfyNotice(user="alice")
+                self.assertEqual(auto_notice.callback_base_url, "http://10.0.0.15:5000")
+
+    def test_cli_user_flag_creates_isolated_user_db_and_validates_username(self) -> None:
+        with patch.dict(os.environ, {"TRACKER_USERS_DIR": str(self.users_dir)}, clear=False):
+            out, err = StringIO(), StringIO()
+            with (
+                patch("notifier.requests.post", side_effect=requests.ConnectionError("offline")),
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                code1 = cli.main(["--user", "alice", "init"])
+                code2 = cli.main([
+                    "--user", "alice", "add", "Creatine",
+                    "--stock", "50", "--unit", "gram", "--dose", "5", "--time", "20:00",
+                ])
+                code_bad_space = cli.main(["--user", "alice smith", "status"])
+                code_bad_both = cli.main(["--user", "alice", "--db", "x.db", "status"])
+
+            self.assertEqual(code1, 0)
+            self.assertEqual(code2, 0)
+            self.assertEqual(code_bad_space, 1)
+            self.assertEqual(code_bad_both, 1)
+            self.assertNotIn("Traceback", out.getvalue() + err.getvalue())
+            self.assertTrue((self.users_dir / "alice.db").exists())
+
+    def test_web_multi_user_login_logout_and_isolation(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TRACKER_DB", None)
+            os.environ.pop("NTFY_TOPIC", None)
+            app = create_app(users_dir=self.users_dir)
+            client = app.test_client()
+
+            # Unauthenticated GET / redirects to /login
+            resp = client.get("/")
+            self.assertEqual(resp.status_code, 302)
+            self.assertIn("/login", resp.headers["Location"])
+
+            # Login page shows the required info note
+            login_html = client.get("/login").get_data(as_text=True)
+            self.assertIn(
+                "Over-simplified for now (single-word username without spaces; no password required).",
+                login_html,
+            )
+
+            # Invalid username with spaces returns 400
+            bad_login = client.post("/login", data={"username": "bad user"})
+            self.assertEqual(bad_login.status_code, 400)
+
+            # Sign in as alice -> creates users/alice.db & shows user + topic + Switch User / Logout
+            ok_login = client.post("/login", data={"username": "alice"}, follow_redirects=True)
+            self.assertEqual(ok_login.status_code, 200)
+            dash_html = ok_login.get_data(as_text=True)
+            self.assertIn("alice", dash_html)
+            self.assertIn("funemployment-alice", dash_html)
+            self.assertIn("Switch User / Logout", dash_html)
+            self.assertTrue((self.users_dir / "alice.db").exists())
+
+            # Add supplement as alice
+            self.assertEqual(
+                client.post("/add", json={"name": "Creatine", "stock_qty": 40, "daily_dose": 5}).status_code,
+                201,
+            )
+            self.assertEqual(len(client.get("/api/supplements").get_json()), 1)
+
+            # Logout and sign in as bob -> bob starts with empty isolated DB
+            logout_resp = client.post("/logout")
+            self.assertEqual(logout_resp.status_code, 302)
+            self.assertEqual(client.post("/login", data={"username": "bob"}).status_code, 302)
+            self.assertTrue((self.users_dir / "bob.db").exists())
+            self.assertEqual(client.get("/api/supplements").get_json(), [])
+
+    def test_ntfy_webhook_endpoints_take_snooze_skip_restock(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TRACKER_DB", None)
+            os.environ.pop("NTFY_TOPIC", None)
+            app = create_app(users_dir=self.users_dir)
+            client = app.test_client()
+
+            # Prepare user 'baha' with Creatine (stock=20, daily_dose=5, threshold=15)
+            client.post("/login", json={"username": "baha"})
+            add_resp = client.post(
+                "/add",
+                json={
+                    "name": "Creatine",
+                    "stock_qty": 20,
+                    "unit": "gram",
+                    "daily_dose": 5,
+                    "low_stock_threshold": 15,
+                    "schedule_time": "20:00",
+                },
+            )
+            self.assertEqual(add_resp.status_code, 201)
+            client.post("/logout")
+
+            # 1) /api/ntfy/take -> deducts 5 g (20 -> 15) and triggers LOW_STOCK alert
+            take_resp = client.post(
+                "/api/ntfy/take",
+                json={
+                    "user": "baha",
+                    "supplement_name": "Creatine",
+                    "taken_at": "2026-11-30 20:00",
+                },
+            )
+            self.assertEqual(take_resp.status_code, 200)
+            take_data = take_resp.get_json()
+            self.assertEqual(take_data["remaining_stock"], 15)
+            self.assertEqual(take_data["alerts"][0]["kind"], "LOW_STOCK")
+
+            # 2) /api/ntfy/snooze -> records 15 min snooze and sends Delay: 15m header
+            mock_resp = MagicMock()
+            mock_resp.raise_for_status.return_value = None
+            with patch("notifier.requests.post", return_value=mock_resp) as mock_post:
+                snooze_resp = client.post(
+                    "/api/ntfy/snooze",
+                    json={"user": "baha", "supplement_name": "Creatine"},
+                )
+            self.assertEqual(snooze_resp.status_code, 200)
+            snooze_data = snooze_resp.get_json()
+            self.assertEqual(snooze_data["snooze_minutes"], 15)
+            self.assertIn(("baha", "creatine"), app.config["SNOOZED_REMINDERS"])
+            mock_post.assert_called_once()
+            self.assertEqual(mock_post.call_args[1]["headers"]["Delay"], "15m")
+
+            # 3) /api/ntfy/skip -> marks daily dose as MISSED without changing stock
+            skip_resp = client.post(
+                "/api/ntfy/skip",
+                json={
+                    "user": "baha",
+                    "supplement_name": "Creatine",
+                    "skipped_at": "2026-12-01 20:00",
+                },
+            )
+            self.assertEqual(skip_resp.status_code, 200)
+            skip_data = skip_resp.get_json()
+            self.assertEqual(skip_data["status"], "MISSED")
+            self.assertIsNotNone(skip_data["log_id"])
+
+            # 4) /api/ntfy/restock (without explicit qty) -> adds max(5*10, 15*2) = 50 (15 -> 65)
+            restock_resp = client.post(
+                "/api/ntfy/restock",
+                json={"user": "baha", "supplement_name": "Creatine"},
+            )
+            self.assertEqual(restock_resp.status_code, 200)
+            restock_data = restock_resp.get_json()
+            self.assertEqual(restock_data["added_qty"], 50)
+            self.assertEqual(restock_data["remaining_stock"], 65)
+
+            # Invalid user / missing supplement return clean 400 / 404
+            self.assertEqual(
+                client.post("/api/ntfy/take", json={"user": "../evil", "supplement_name": "Creatine"}).status_code,
+                400,
+            )
+            self.assertEqual(
+                client.post("/api/ntfy/restock", json={"user": "baha", "supplement_name": "Unknown"}).status_code,
+                404,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

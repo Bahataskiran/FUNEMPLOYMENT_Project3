@@ -25,8 +25,10 @@ from models import (
     now_iso_date,
     parse_ingredients_spec,
     resolve_reference_datetime,
+    resolve_user_db_path,
     validate_iso_date,
     validate_iso_datetime,
+    validate_username,
 )
 from notifier import build_notice_channels
 from repository import SqliteSupplementRepository, UNSET
@@ -93,8 +95,13 @@ def build_parser() -> StrictArgumentParser:
     )
     parser.add_argument(
         "--db",
-        default="tracker.db",
+        default=None,
         help="SQLite veritabanı dosya yolu (varsayılan: tracker.db)",
+    )
+    parser.add_argument(
+        "--user",
+        default=None,
+        help="Tek kelimelik kullanıcı adı; users/<username>.db dosyasını açar/oluşturur",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -307,16 +314,39 @@ def build_parser() -> StrictArgumentParser:
 
 
 def _run_command(args: argparse.Namespace) -> int:
-    conn = connect(args.db)
+    if args.db is not None and args.user is not None:
+        raise ValueError(
+            "--db ve --user parametreleri aynı anda kullanılamaz; lütfen yalnızca birini belirtin."
+        )
+    active_user: str | None = None
+    if args.user is not None:
+        active_user = validate_username(args.user)
+        db_target = str(resolve_user_db_path(active_user))
+    else:
+        db_target = args.db if args.db is not None else "tracker.db"
+
+    conn = connect(db_target)
     try:
         if args.command == "init":
             init_schema(conn)
-            print(f"Temiz veritabanı şeması oluşturuldu (STRICT + FOREIGN KEY): '{args.db}'.")
+            print(f"Temiz veritabanı şeması oluşturuldu (STRICT + FOREIGN KEY): '{db_target}'.")
             return 0
 
         init_schema(conn)
         repo = SqliteSupplementRepository(conn)
         service = SupplementService(repo=repo)
+
+        def _restock_qty_for(supp_name: str) -> int | None:
+            supp = service.get_supplement(supp_name)
+            return service.suggest_restock_qty(supp) if supp is not None else None
+
+        def _channels():
+            return build_notice_channels(
+                use_ntfy=True,
+                stream=sys.stdout,
+                user=active_user,
+                restock_qty_resolver=_restock_qty_for,
+            )
 
         if args.command == "add":
             ingredients = parse_ingredients_spec(args.ingredients)
@@ -388,7 +418,7 @@ def _run_command(args: argparse.Namespace) -> int:
             )
             print(result.message)
             if result.alerts:
-                channels = build_notice_channels(use_ntfy=True, stream=sys.stdout)
+                channels = _channels()
                 acks = service.dispatch_alerts(result.alerts, channels=channels)
                 for ack in acks:
                     if ack.startswith("NTFY "):
@@ -397,7 +427,7 @@ def _run_command(args: argparse.Namespace) -> int:
 
         if args.command == "sim-step":
             ref_at = validate_iso_datetime(args.at)
-            channels = build_notice_channels(use_ntfy=True, stream=sys.stdout)
+            channels = _channels()
             outcome, items, alerts, acks = service.run_sim_step(
                 reference_at=ref_at,
                 supplement_name=args.supplement,
@@ -438,7 +468,7 @@ def _run_command(args: argparse.Namespace) -> int:
             return 0
 
         if args.command == "demo-30d":
-            channels = build_notice_channels(use_ntfy=True, stream=sys.stdout)
+            channels = _channels()
             outcome, msg, rep = service.run_demo_simulation(
                 supplement_name=args.supplement,
                 days=args.days,
@@ -538,7 +568,7 @@ def _run_command(args: argparse.Namespace) -> int:
                 args.at,
                 default_time_for_date="23:59:00",
             )
-            channels = build_notice_channels(use_ntfy=True, stream=sys.stdout)
+            channels = _channels()
             statuses, alerts, acks = service.check_alerts(
                 reference_at=ref_at,
                 notify=True,

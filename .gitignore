@@ -9,7 +9,8 @@ __pycache__/
 venv/
 env/
 
-# Local databases, backups, dumps & temporary exports
+# Local databases, per-user DBs, backups, dumps & temporary exports
+users/
 *.db
 *.db-journal
 *.db-wal
