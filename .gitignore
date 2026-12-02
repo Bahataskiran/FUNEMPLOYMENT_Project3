@@ -19,7 +19,7 @@ env/
 *.sql
 *.json
 
-# Environment secrets (e.g. Telegram token)
+# Environment secrets / local overrides
 .env
 .env.*
 

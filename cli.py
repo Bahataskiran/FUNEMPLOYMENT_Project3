@@ -6,7 +6,7 @@ Features:
 - Full dynamic inventory management: `add`, `remove` (`delete`), `restock`, `update`
 - Hour-based time simulation (`sim-step --at "YYYY-MM-DD HH:MM"`)
 - Automated 30-day simulation & statistics report (`demo-30d`)
-- Polymorphic alert dispatch through notifier.py (TelegramNotice + ConsoleNotice fallback)
+- Polymorphic alert dispatch through notifier.py (NtfyNotice + ConsoleNotice fallback)
 - Daily/weekly reports (`report [--weekly]`) and online backup / SQL dump (`backup [--sql]`)
 - Strict zero-traceback error handling with clean Turkish messages and safe exit code 1
 """
@@ -274,7 +274,7 @@ def build_parser() -> StrictArgumentParser:
     p_check.add_argument(
         "--notify",
         action="store_true",
-        help="Bildirimleri TelegramNotice (token yoksa ConsoleNotice) üzerinden gönderir (varsayılan olarak etkindir)",
+        help="Bildirimleri NtfyNotice (ağ hatasında ConsoleNotice fallback) üzerinden gönderir (varsayılan olarak etkindir)",
     )
 
     # lookup
@@ -388,19 +388,25 @@ def _run_command(args: argparse.Namespace) -> int:
             )
             print(result.message)
             if result.alerts:
-                channels = build_notice_channels(use_telegram=True, stream=sys.stdout)
-                service.dispatch_alerts(result.alerts, channels=channels)
+                channels = build_notice_channels(use_ntfy=True, stream=sys.stdout)
+                acks = service.dispatch_alerts(result.alerts, channels=channels)
+                for ack in acks:
+                    if ack.startswith("NTFY "):
+                        print(f"[ntfy.sh] {ack[5:]}")
             return 0 if result.outcome == Outcome.OK else 1
 
         if args.command == "sim-step":
             ref_at = validate_iso_datetime(args.at)
-            channels = build_notice_channels(use_telegram=True, stream=sys.stdout)
-            outcome, items, alerts, _ = service.run_sim_step(
+            channels = build_notice_channels(use_ntfy=True, stream=sys.stdout)
+            outcome, items, alerts, acks = service.run_sim_step(
                 reference_at=ref_at,
                 supplement_name=args.supplement,
                 notify=True,
                 channels=channels,
             )
+            for ack in acks:
+                if ack.startswith("NTFY "):
+                    print(f"[ntfy.sh] {ack[5:]}")
             if outcome == Outcome.NOT_FOUND:
                 print(f"'{args.supplement}' adlı takviye bulunamadı.", file=sys.stderr)
                 return 1
@@ -432,7 +438,7 @@ def _run_command(args: argparse.Namespace) -> int:
             return 0
 
         if args.command == "demo-30d":
-            channels = build_notice_channels(use_telegram=True, stream=sys.stdout)
+            channels = build_notice_channels(use_ntfy=True, stream=sys.stdout)
             outcome, msg, rep = service.run_demo_simulation(
                 supplement_name=args.supplement,
                 days=args.days,
@@ -532,12 +538,15 @@ def _run_command(args: argparse.Namespace) -> int:
                 args.at,
                 default_time_for_date="23:59:00",
             )
-            channels = build_notice_channels(use_telegram=True, stream=sys.stdout)
-            statuses, alerts, _ = service.check_alerts(
+            channels = build_notice_channels(use_ntfy=True, stream=sys.stdout)
+            statuses, alerts, acks = service.check_alerts(
                 reference_at=ref_at,
                 notify=True,
                 channels=channels,
             )
+            for ack in acks:
+                if ack.startswith("NTFY "):
+                    print(f"[ntfy.sh] {ack[5:]}")
             if not statuses:
                 print("Envanterde kontrol edilecek takviye yok.")
                 return 0

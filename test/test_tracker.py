@@ -5,7 +5,7 @@ Covers:
 - Dynamic inventory management (empty init, add with --dose, restock, update, transactional remove)
 - Hour-based time simulation (`sim-step`: 19:00 upcoming alert, 19:30 take, 21:00 MISSED + no duplicates)
 - 30-day automated simulation (`demo-30d`) statistics accuracy (sufficient & insufficient stock)
-- Polymorphic Notice channels: ConsoleNotice and TelegramNotice (inline 'Aldım' button + fallback)
+- Polymorphic Notice channels: ConsoleNotice and NtfyNotice (ntfy.sh push + offline fallback)
 - Zero-traceback CLI rigor on negative/zero/non-numeric/bad-date/bad-adherence/bad-path inputs
 - SQLite STRICT, PRAGMA foreign_keys = ON, explicit ROLLBACK, conn.backup(), conn.iterdump()
 - Flask web routes (add, take, restock, remove, check, stats, 30-day history display)
@@ -15,16 +15,26 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from urllib.error import URLError
+from unittest.mock import MagicMock, patch
+
+import requests
 
 import cli
 from database import backup_database, connect, dump_database_sql, init_schema, transaction
 from models import Alert, Outcome
-from notifier import ConsoleNotice, Notice, TelegramNotice
+from notifier import (
+    ConsoleNotice,
+    DEFAULT_NTFY_SERVER,
+    DEFAULT_NTFY_TOPIC,
+    Notice,
+    NtfyNotice,
+    build_notifier,
+)
 from repository import InMemorySupplementRepository, SqliteSupplementRepository
 from service import SupplementService
 from web import create_app
@@ -405,13 +415,7 @@ class TestSqliteConstraintsBackupsAndTransactions(unittest.TestCase):
 
 
 class TestPolymorphicNotices(unittest.TestCase):
-    def test_telegram_notice_payload_contains_aldim_button(self) -> None:
-        captured: list[tuple[str, dict]] = []
-
-        def fake_sender(url: str, payload: dict) -> dict:
-            captured.append((url, payload))
-            return {"ok": True, "result": {"message_id": 42}}
-
+    def test_ntfy_notice_sends_push_with_default_and_env_config(self) -> None:
         alert = Alert(
             kind="UPCOMING_DOSE",
             message="Creatine için yaklaşan doz.",
@@ -419,22 +423,42 @@ class TestPolymorphicNotices(unittest.TestCase):
             supplement_id=7,
             supplement_name="Creatine",
         )
-        notice = TelegramNotice(
-            bot_token="12345:FAKE_TOKEN",
-            chat_id="987654",
-            http_sender=fake_sender,
-        )
-        ack = notice.send(alert)
-        self.assertTrue(ack.startswith("TELEGRAM "))
-        self.assertEqual(len(captured), 1)
-        url, payload = captured[0]
-        self.assertIn("12345:FAKE_TOKEN/sendMessage", url)
-        self.assertEqual(payload["chat_id"], "987654")
-        button = payload["reply_markup"]["inline_keyboard"][0][0]
-        self.assertEqual(button["text"], "Aldım")
-        self.assertEqual(button["callback_data"], "take:7")
 
-    def test_telegram_notice_falls_back_to_console_when_unconfigured_or_network_error(self) -> None:
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.return_value = None
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NTFY_TOPIC", None)
+            os.environ.pop("NTFY_SERVER", None)
+            with patch("notifier.requests.post", return_value=mock_resp) as mock_post:
+                notice = build_notifier()
+                self.assertIsInstance(notice, NtfyNotice)
+                ack = notice.send(alert)
+                self.assertTrue(ack.startswith("NTFY "))
+                mock_post.assert_called_once()
+                call_args, call_kwargs = mock_post.call_args
+                self.assertEqual(call_args[0], f"{DEFAULT_NTFY_SERVER}/{DEFAULT_NTFY_TOPIC}")
+                self.assertEqual(call_kwargs["timeout"], 5.0)
+                self.assertEqual(call_kwargs["headers"]["Title"], "Supplement Tracker [UPCOMING_DOSE]")
+                self.assertEqual(call_kwargs["headers"]["Priority"], "default")
+                self.assertIn(b"ALERT [UPCOMING_DOSE]", call_kwargs["data"])
+
+        # Custom NTFY_TOPIC & NTFY_SERVER from environment
+        with patch.dict(
+            os.environ,
+            {"NTFY_TOPIC": "custom-topic-42", "NTFY_SERVER": "https://ntfy.example.org/"},
+            clear=False,
+        ):
+            with patch("notifier.requests.post", return_value=mock_resp) as mock_post:
+                custom_notice = NtfyNotice()
+                self.assertEqual(custom_notice.endpoint, "https://ntfy.example.org/custom-topic-42")
+                custom_notice.send(alert)
+                self.assertEqual(
+                    mock_post.call_args[0][0],
+                    "https://ntfy.example.org/custom-topic-42",
+                )
+
+    def test_ntfy_notice_falls_back_to_console_on_network_timeout_or_http_error(self) -> None:
         alert = Alert(
             kind="MISSED_DOSE",
             message="Creatine günlük dozu kaçırıldı.",
@@ -443,40 +467,42 @@ class TestPolymorphicNotices(unittest.TestCase):
             supplement_name="Creatine",
         )
 
+        # Case 1: Network timeout / connection error
         out_buf = StringIO()
         warn_buf = StringIO()
-        unconfigured = TelegramNotice(
-            bot_token="",
-            chat_id="",
-            fallback=ConsoleNotice(out_buf),
-            warning_stream=warn_buf,
-        )
-        ack1 = unconfigured.send(alert)
-        self.assertTrue(ack1.startswith("FALLBACK->CONSOLE "))
-        self.assertIn("ALERT [MISSED_DOSE]", out_buf.getvalue())
+        with patch("notifier.requests.post", side_effect=requests.Timeout("timed out")):
+            notice = NtfyNotice(
+                fallback=ConsoleNotice(out_buf),
+                warning_stream=warn_buf,
+            )
+            ack1 = notice.send(alert)
+            self.assertTrue(ack1.startswith("FALLBACK->CONSOLE "))
+            self.assertIn("ALERT [MISSED_DOSE]", out_buf.getvalue())
+            self.assertIn("ConsoleNotice", warn_buf.getvalue())
 
+        # Case 2: HTTP 500 error via raise_for_status()
         out_buf2 = StringIO()
         warn_buf2 = StringIO()
-
-        def failing_sender(_url: str, _payload: dict) -> dict:
-            raise URLError("offline")
-
-        failing = TelegramNotice(
-            bot_token="123:ABC",
-            chat_id="999",
-            fallback=ConsoleNotice(out_buf2),
-            http_sender=failing_sender,
-            warning_stream=warn_buf2,
-        )
-        ack2 = failing.send(alert)
-        self.assertTrue(ack2.startswith("FALLBACK->CONSOLE "))
-        self.assertIn("ALERT [MISSED_DOSE]", out_buf2.getvalue())
+        bad_resp = MagicMock()
+        bad_resp.raise_for_status.side_effect = requests.HTTPError("500 Server Error")
+        with patch("notifier.requests.post", return_value=bad_resp):
+            notice2 = NtfyNotice(
+                fallback=ConsoleNotice(out_buf2),
+                warning_stream=warn_buf2,
+            )
+            ack2 = notice2.send(alert)
+            self.assertTrue(ack2.startswith("FALLBACK->CONSOLE "))
+            self.assertIn("ALERT [MISSED_DOSE]", out_buf2.getvalue())
 
 
 class TestCliRigorSimStepAndDemo30d(unittest.TestCase):
     def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
         out, err = StringIO(), StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
+        with (
+            patch("notifier.requests.post", side_effect=requests.ConnectionError("offline test")),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
             code = cli.main(argv)
         return code, out.getvalue(), err.getvalue()
 

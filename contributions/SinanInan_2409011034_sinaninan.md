@@ -7,15 +7,15 @@
 
 ## Üstlenilen Mimari Sorumluluklar
 
-Polimorfik bildirim kanalı mimarisini, Telegram Bot API entegrasyonunu, ortak servis katmanını kullanan dinamik Flask web arayüzünü ve projenin kurulum/kullanım dokümantasyonu ile paketleme dosyalarını geliştirdim.
+Polimorfik bildirim kanalı mimarisini, `ntfy.sh` push bildirim entegrasyonunu, ortak servis katmanını kullanan dinamik Flask web arayüzünü ve projenin kurulum/kullanım dokümantasyonu ile paketleme dosyalarını geliştirdim.
 
 ## Yapılan Teknik Geliştirmeler ve Eklenen Bileşenler
 
-### 1. Polimorfik Bildirim Sistemi ve Telegram Entegrasyonu (`notifier.py`)
+### 1. Polimorfik Bildirim Sistemi ve `ntfy.sh` Push Entegrasyonu (`notifier.py`)
 - `Notice(ABC)` soyut taban sınıfı (`clean(text)` ve `@abstractmethod send(alert) -> str`) ile Liskov Yerine Geçebilirlik Prensibine uygun bildirim sözleşmesini kurdum.
 - `ConsoleNotice(Notice)`: Herhangi bir metin akışına (`sys.stdout` veya testlerde `StringIO`) yazan konsol bildirim kanalını geliştirdim.
-- `TelegramNotice(Notice)`: Harici kütüphane gerektirmeden `urllib.request` ile `TELEGRAM_BOT_TOKEN` ve `TELEGRAM_CHAT_ID` ortam değişkenlerini okuyarak Telegram Bot API `sendMessage` uç noktasına inline `"Aldım"` (`callback_data="take:<id>"`) butonlu bildirim gönderen sınıfı yazdım. Kimlik bilgileri eksikse veya ağ hatası oluşursa çökmeden otomatik `ConsoleNotice` fallback'ine geçişi sağladım.
-- `build_notice_channels()`: Aktif bildirim kanallarını oluşturan fabrika fonksiyonunu ekledim.
+- `NtfyNotice(Notice)`: `requests.post` kullanarak `NTFY_TOPIC` (varsayılan: `funemployment-supplement-alert`) ve isteğe bağlı `NTFY_SERVER` (varsayılan: `https://ntfy.sh`) ortam değişkenleriyle `Title` ve `Priority` başlıkları altında gerçek push bildirimi gönderen sınıfı yazdım. Ağ hatası (`requests.RequestException`), zaman aşımı (`timeout=5`) veya HTTP 4xx/5xx durumunda çökmeden otomatik `ConsoleNotice` fallback'ine geçişi sağladım.
+- `build_notifier()` & `build_notice_channels()`: Varsayılan olarak `NtfyNotice` (otomatik `ConsoleNotice` fallback'li) döndüren fabrika fonksiyonlarını ekledim.
 
 ### 2. Dinamik Flask Web Arayüzü ve JSON API (`web.py`)
 - `create_app(db_path)`: `flask.g` ve `teardown_appcontext` ile istek başına güvenli SQLite bağlantısı yöneten, `SupplementService` ile birebir aynı iş kurallarını paylaşan uygulama fabrikasını geliştirdim.

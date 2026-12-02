@@ -1,6 +1,6 @@
 # Supplement & Med Tracker
 
-Python 3.12+ ve SQLite tabanlı, katmanlı mimariye (Repository + Service + CLI/Flask Web) sahip, dinamik envanter yönetimli, saat/gün simülasyonlu ve Telegram bildirim destekli takviye ve ilaç takip uygulaması.
+Python 3.12+ ve SQLite tabanlı, katmanlı mimariye (Repository + Service + CLI/Flask Web) sahip, dinamik envanter yönetimli, saat/gün simülasyonlu ve `ntfy.sh` push bildirim destekli takviye ve ilaç takip uygulaması.
 
 ## Proje Klasör Yapısı
 
@@ -16,7 +16,7 @@ Python 3.12+ ve SQLite tabanlı, katmanlı mimariye (Repository + Service + CLI/
 ├── requirements.txt
 ├── README.md
 ├── .gitignore
-├── tests/
+├── test/
 │   └── test_tracker.py
 └── contributions/
     ├── MehmetBahaTaskiran_2409011013_Bahataskiran.md
@@ -34,14 +34,14 @@ Python 3.12+ ve SQLite tabanlı, katmanlı mimariye (Repository + Service + CLI/
 | `database.py` | `sqlite3.connect(..., autocommit=True)`, `PRAGMA foreign_keys = ON`, 3 adet `STRICT` tablo (`supplements`, `supplement_ingredients`, `intake_logs`), mükerrer `MISSED` engelleyen kısmi benzersiz indeks, açık SQL `BEGIN`/`COMMIT`/`ROLLBACK` transaction yönetimi, `conn.backup` ve `conn.iterdump` |
 | `repository.py` | `SupplementRepository(ABC)` sözleşmesi, parametreli SQLite CRUD/JOIN katmanı (`SqliteSupplementRepository`) ve veritabanısız birim test deposu (`InMemorySupplementRepository`) |
 | `service.py` | CLI ve Flask tarafından ortak kullanılan iş mantığı: dinamik envanter CRUD, stok/üst limit (UL) kuralları, saat bazlı `sim-step`, 30 günlük `demo-30d` simülasyonu, günlük/haftalık raporlar ve uyum istatistikleri |
-| `notifier.py` | `Notice(ABC)` polimorfik bildirim kanalları: `ConsoleNotice` ve inline `"Aldım"` (`callback_data`) butonlu `TelegramNotice` (token ayarlı değilse veya ağ hatasında çökmeden `ConsoleNotice` fallback'i) |
+| `notifier.py` | `Notice(ABC)` polimorfik bildirim kanalları: `ConsoleNotice` ve `ntfy.sh` push bildirimi gönderen `NtfyNotice` (ağ/zaman aşımı/HTTP hatasında çökmeden otomatik `ConsoleNotice` fallback'i) |
 | `cli.py` | Tamamen `argparse` tabanlı (sıfır `input()`), sıfır-traceback hata yakalamalı CLI |
 | `web.py` | Aynı `SupplementService` katmanını paylaşan Flask web arayüzü ve JSON API |
-| `tests/test_tracker.py` | InMemory + SQLite iş kuralları, `sim-step`, `demo-30d`, `STRICT`/FK/ROLLBACK, yedekleme, Telegram fallback, zero-traceback CLI ve Flask testleri |
+| `test/test_tracker.py` | InMemory + SQLite iş kuralları, `sim-step`, `demo-30d`, `STRICT`/FK/ROLLBACK, yedekleme, `ntfy.sh` fallback, zero-traceback CLI ve Flask testleri |
 
 ## Kurulum
 
-CLI yalnızca Python 3.12+ standart kütüphanesiyle çalışır. Flask web arayüzünü çalıştırmak için bağımlılığı kurun:
+Gerekli bağımlılıkları (`Flask`, `requests`) kurun:
 
 ```powershell
 pip install -r requirements.txt
@@ -107,14 +107,16 @@ python cli.py --db tracker.db backup tracker-backup.db
 python cli.py --db tracker.db backup tracker-dump.sql --sql
 ```
 
-### 5. Telegram Bildirim Yapılandırması (`notifier.py`)
+### 5. `ntfy.sh` Push Bildirim Yapılandırması (`notifier.py`)
 
-`take`, `sim-step`, `demo-30d` ve `check` komutlarındaki uyarılar `TelegramNotice` üzerinden `"Aldım"` (`callback_data="take:<id>"`) inline butonuyla gönderilir. Ortam değişkenleri ayarlı değilse program çökmeden otomatik olarak `ConsoleNotice` üzerinden devam eder:
+`take`, `sim-step`, `demo-30d` ve `check` komutlarındaki uyarılar `NtfyNotice` üzerinden `ntfy.sh` push bildirimi olarak gönderilir. `NTFY_TOPIC` tanımlı değilse varsayılan `"funemployment-supplement-alert"` kanalı kullanılır (isteğe bağlı `NTFY_SERVER`, varsayılan `"https://ntfy.sh"`). İnternet bağlantısı yoksa, zaman aşımı veya HTTP hatası oluşursa uygulama çökmeden otomatik olarak `ConsoleNotice` üzerinden devam eder:
 
 ```powershell
-$env:TELEGRAM_BOT_TOKEN = "123456:BOT_TOKEN"
-$env:TELEGRAM_CHAT_ID   = "CHAT_ID"
+$env:NTFY_TOPIC  = "funemployment-supplement-alert"
+$env:NTFY_SERVER = "https://ntfy.sh"
 ```
+
+Telefonunuzda veya tarayıcıda `https://ntfy.sh/funemployment-supplement-alert` kanalına abone olarak bildirimleri anlık alabilirsiniz.
 
 ## Flask Web Arayüzü
 
@@ -131,5 +133,5 @@ python web.py
 ## Testleri Çalıştırma
 
 ```powershell
-python -m unittest discover tests -v
+python -m unittest discover test -v
 ```
